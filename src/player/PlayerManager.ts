@@ -20,6 +20,9 @@ export class YesubassPlayer {
     private isRecovering: boolean = false;
     public soundboardSavedState: { track: QueuedTrack; position: number } | null = null;
     public isPlayingSoundboard: boolean = false;
+    private isHandlingException: boolean = false;
+    private failedNodesForTrack: Set<string> = new Set();
+    private triedAltSourcesForTrack: boolean = false;
 
     constructor(client: YesubassClient, player: Player, guildId: string, textChannelId: string, voiceChannelId: string) {
         this.client = client;
@@ -50,8 +53,8 @@ export class YesubassPlayer {
         });
 
         this.player.on('end', async (_data: any) => {
-            // Ignore replaced events to prevent race conditions during skip or track switching
-            if (_data?.reason === 'replaced' || _data?.reason === 'REPLACED') {
+            // Ignore replaced events or loadFailed while exception failover is running
+            if (_data?.reason === 'replaced' || _data?.reason === 'REPLACED' || this.isHandlingException) {
                 return;
             }
 
@@ -156,19 +159,118 @@ export class YesubassPlayer {
 
         this.player.on('exception', (_data) => {
             logger.error(`Player exception in ${this.guildId}`, _data);
+            this.isHandlingException = true;
+            void this.handleTrackException(_data);
+        });
+    }
+
+    private cleanSearchTitle(title: string): string {
+        return title
+            .replace(/\[.*?\]|\(.*?\)/g, ' ')
+            .replace(/\|.*$/, '')
+            .replace(/\b(official|lyric|lyrics|video|audio|hd|4k|full song)\b/gi, ' ')
+            .replace(/\s+/g, ' ')
+            .trim() || title;
+    }
+
+    private extractFirstTrack(res: any): any | null {
+        if (!res || !res.data || res.loadType === 'error' || res.loadType === 'empty') return null;
+        if (res.loadType === 'search') return Array.isArray(res.data) ? res.data[0] || null : null;
+        if (res.loadType === 'playlist') return res.data.tracks?.[0] || null;
+        if (res.loadType === 'track') return res.data;
+        return null;
+    }
+
+    private async handleTrackException(data: any) {
+        try {
+            const failedTrack = this.queue.current;
+            const currentNodeName = this.player?.node?.name;
+            const errMsg = String(data?.exception?.message || '');
+
+            if (currentNodeName) {
+                this.failedNodesForTrack.add(currentNodeName);
+                if (/All clients failed|Sign in to confirm|requires login|403|bot/i.test(errMsg)) {
+                    this.client.lavalink.markNodePlaybackFailure(currentNodeName);
+                }
+            }
+
+            if (failedTrack) {
+                const healthyNodes = this.client.lavalink.getHealthyNodes();
+                const nextNode = healthyNodes.find(n => !this.failedNodesForTrack.has(n.name));
+
+                // 1. Try failing over to another healthy node
+                if (nextNode && typeof (this.player as any).move === 'function') {
+                    logger.info(`[Failover] Moving ${this.guildId} from ${currentNodeName} to ${nextNode.name} for "${failedTrack.track?.info?.title}"`);
+                    try {
+                        (this.player as any).track = null;
+                        const moved = await this.player.move(nextNode.name);
+                        if (moved) {
+                            const query = failedTrack.track?.info?.uri || `ytsearch:${failedTrack.track?.info?.title}`;
+                            const resolved = await nextNode.rest.resolve(query).catch(() => null);
+                            const freshTrack = this.extractFirstTrack(resolved) || failedTrack.track;
+                            if (freshTrack?.encoded) {
+                                this.queue.current = { track: freshTrack, requester: failedTrack.requester };
+                                this.lastPosition = 0;
+                                await this.player.playTrack({ track: { encoded: freshTrack.encoded } });
+                                this.client.emit('playerUpdate', this);
+                                return;
+                            }
+                        }
+                    } catch (moveErr) {
+                        logger.warn(`[Failover] Node failover to ${nextNode.name} failed:`, moveErr);
+                    }
+                }
+
+                // 2. Try non-YouTube fallback sources (JioSaavn / SoundCloud) if YouTube failed across nodes
+                if (!this.triedAltSourcesForTrack && failedTrack.track?.info?.title) {
+                    this.triedAltSourcesForTrack = true;
+                    const cleanTitle = this.cleanSearchTitle(failedTrack.track.info.title);
+                    const altQueries = this.isPlayingSoundboard
+                        ? [`scsearch:${cleanTitle}`]
+                        : [`jssearch:${cleanTitle}`, `scsearch:${cleanTitle}`];
+                    for (const node of healthyNodes) {
+                        for (const altQuery of altQueries) {
+                            try {
+                                const resolved = await node.rest.resolve(altQuery);
+                                const altTrack = this.extractFirstTrack(resolved);
+                                if (altTrack?.encoded) {
+                                    if (node.name !== this.player?.node?.name && typeof (this.player as any).move === 'function') {
+                                        (this.player as any).track = null;
+                                        await this.player.move(node.name).catch(() => false);
+                                    }
+                                    logger.info(`[Fallback] Playing "${altTrack.info?.title}" via ${altQuery.split(':')[0]} on ${this.player?.node?.name}`);
+                                    this.queue.current = { track: altTrack, requester: failedTrack.requester };
+                                    this.lastPosition = 0;
+                                    await this.player.playTrack({ track: { encoded: altTrack.encoded } });
+                                    this.client.emit('playerUpdate', this);
+                                    return;
+                                }
+                            } catch {
+                                // try next alternative source/node
+                            }
+                        }
+                    }
+                }
+            }
+
             this.sendMessage('⚠️ **Error:** An exception occurred while playing the track.');
             if (this.isPlayingSoundboard) {
-                this.player.stopTrack().catch(() => {});
+                this.isPlayingSoundboard = false;
+                await this.player.stopTrack().catch(() => {});
             } else {
-                this.playNext();
+                await this.playNext();
             }
             this.client.emit('playerUpdate', this);
-        });
+        } finally {
+            this.isHandlingException = false;
+        }
     }
 
     public async playTrack(queuedTrack: QueuedTrack) {
         this.isPlayingSoundboard = false;
         this.soundboardSavedState = null;
+        this.failedNodesForTrack.clear();
+        this.triedAltSourcesForTrack = false;
         this.queue.current = queuedTrack;
         this.lastPosition = 0;
         await this.player.playTrack({ track: { encoded: queuedTrack.track.encoded } });
@@ -184,6 +286,8 @@ export class YesubassPlayer {
             };
         }
         this.isPlayingSoundboard = true;
+        this.failedNodesForTrack.clear();
+        this.triedAltSourcesForTrack = false;
         this.queue.current = queuedTrack;
         this.lastPosition = 0;
         await this.player.playTrack({ track: { encoded: queuedTrack.track.encoded } });

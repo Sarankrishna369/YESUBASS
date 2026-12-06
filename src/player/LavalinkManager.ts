@@ -6,6 +6,7 @@ import { logger } from '../utils/logger';
 export class LavalinkManager {
     public shoukaku: Shoukaku;
     private nodeReferences: Map<string, Node> = new Map();
+    private nodeCooldowns: Map<string, number> = new Map();
 
     constructor(client: YesubassClient) {
         const nodes: NodeOption[] = config.lavalink.map((node) => ({
@@ -43,8 +44,8 @@ export class LavalinkManager {
                     return undefined;
                 }
                 
-                const sorted = availableNodes.sort((a, b) => a.penalties - b.penalties);
-                logger.info(`nodeResolver: Selected ${sorted[0].name} (penalties: ${sorted[0].penalties}, healthy: ${availableNodes.length})`);
+                const sorted = availableNodes.sort((a, b) => this.getNodeScore(a) - this.getNodeScore(b));
+                logger.info(`nodeResolver: Selected ${sorted[0].name} (score: ${this.getNodeScore(sorted[0])}, healthy: ${availableNodes.length})`);
                 return sorted[0];
             }
         });
@@ -142,12 +143,28 @@ export class LavalinkManager {
     }
 
     /**
-     * Returns all connected Lavalink nodes sorted by lowest penalty load.
+     * Temporarily deprioritizes a node after a playback/YouTube block exception.
+     */
+    public markNodePlaybackFailure(nodeName: string, durationMs: number = 300000) {
+        this.nodeCooldowns.set(nodeName, Date.now() + durationMs);
+        logger.warn(`Marked node ${nodeName} on cooldown for ${Math.round(durationMs / 1000)}s due to playback failure.`);
+    }
+
+    private getNodeScore(node: Node): number {
+        const cooldownUntil = this.nodeCooldowns.get(node.name) || 0;
+        const cooldownPenalty = cooldownUntil > Date.now() ? 1000000 : 0;
+        const playing = node.stats?.playingPlayers ?? 0;
+        const cpuLoad = Math.round((node.stats?.cpu?.lavalinkLoad ?? 0) * 100);
+        return cooldownPenalty + playing * 10 + cpuLoad;
+    }
+
+    /**
+     * Returns all connected Lavalink nodes sorted by lowest load & cooldown score.
      */
     public getHealthyNodes(): Node[] {
         const nodesMap = this.shoukaku.nodes.size > 0 ? this.shoukaku.nodes : this.nodeReferences;
         return Array.from(nodesMap.values())
             .filter(node => node.state === 1)
-            .sort((a, b) => a.penalties - b.penalties);
+            .sort((a, b) => this.getNodeScore(a) - this.getNodeScore(b));
     }
 }
