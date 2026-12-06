@@ -325,6 +325,61 @@ async function resolveWithFallback(
     return { result: null, lastError };
 }
 
+/**
+ * Joins a voice channel with lock protection and automatic node failover if a node fails player creation.
+ */
+async function joinVoiceWithFailover(
+    client: YesubassClient,
+    guildId: string,
+    channelId: string
+): Promise<YesubassPlayer> {
+    let joinLock = client.joinLocks.get(guildId);
+    if (!joinLock) {
+        joinLock = new Mutex();
+        client.joinLocks.set(guildId, joinLock);
+    }
+
+    const unlock = await joinLock.lock();
+    try {
+        const existing = client.players.get(guildId);
+        if (existing) return existing;
+
+        const maxAttempts = Math.max(1, client.lavalink.getHealthyNodes().length);
+        let lastErr: any = null;
+
+        for (let attempt = 0; attempt < maxAttempts; attempt++) {
+            const candidateNode = client.lavalink.getHealthyNodes()[0];
+            if (!candidateNode) {
+                throw new Error('No Lavalink nodes are currently available.');
+            }
+
+            try {
+                const guild = client.guilds.cache.get(guildId);
+                const shoukakuPlayer = await client.lavalink.shoukaku.joinVoiceChannel({
+                    guildId,
+                    channelId,
+                    shardId: guild?.shardId ?? 0,
+                    deaf: true
+                });
+
+                const player = new YesubassPlayer(client, shoukakuPlayer, guildId, '', channelId);
+                client.players.set(guildId, player);
+                logger.info(`[API] Joined voice channel in guild ${guildId} using node ${shoukakuPlayer.node.name}`);
+                return player;
+            } catch (err) {
+                lastErr = err;
+                logger.warn(`[API] joinVoiceChannel failed on ${candidateNode.name} (attempt ${attempt + 1}/${maxAttempts}):`, (err as any)?.message || err);
+                client.lavalink.markNodePlaybackFailure(candidateNode.name);
+                await client.lavalink.shoukaku.leaveVoiceChannel(guildId).catch(() => {});
+            }
+        }
+
+        throw lastErr || new Error('Failed to join voice channel on all available nodes.');
+    } finally {
+        unlock();
+    }
+}
+
 export function startApiServer(client: YesubassClient) {
     const app = express();
     const searchCache = new Map<string, { timestamp: number, results: any[] }>();
@@ -516,36 +571,10 @@ export function startApiServer(client: YesubassClient) {
             }
 
             if (!player) {
-                let joinLock = client.joinLocks.get(targetGuildId);
-                if (!joinLock) {
-                    joinLock = new Mutex();
-                    client.joinLocks.set(targetGuildId, joinLock);
+                if (client.lavalink.getHealthyNodes().length === 0) {
+                    return res.status(503).json({ error: 'No Lavalink nodes are currently available.' });
                 }
-
-                const unlock = await joinLock.lock();
-                try {
-                    player = client.players.get(targetGuildId) || null;
-                    if (!player) {
-                        const node = client.lavalink.shoukaku.options.nodeResolver(client.lavalink.shoukaku.nodes);
-                        if (!node) {
-                            return res.status(503).json({ error: 'No Lavalink nodes are currently available.' });
-                        }
-
-                        const guild = client.guilds.cache.get(targetGuildId);
-                        const shoukakuPlayer = await client.lavalink.shoukaku.joinVoiceChannel({
-                            guildId: targetGuildId,
-                            channelId: targetVoiceChannelId,
-                            shardId: guild?.shardId ?? 0,
-                            deaf: true
-                        });
-                        
-                        player = new YesubassPlayer(client, shoukakuPlayer, targetGuildId, '', targetVoiceChannelId);
-                        client.players.set(targetGuildId, player);
-                        logger.info(`[API] Joined voice channel for soundboard in guild ${targetGuildId}`);
-                    }
-                } finally {
-                    unlock();
-                }
+                player = await joinVoiceWithFailover(client, targetGuildId, targetVoiceChannelId);
             }
 
             const user = client.users.cache.get(userId) || { id: userId, username: userName || 'Web User' };
@@ -707,37 +736,10 @@ export function startApiServer(client: YesubassClient) {
 
         try {
             if (!player) {
-                let joinLock = client.joinLocks.get(targetGuildId);
-                if (!joinLock) {
-                    joinLock = new Mutex();
-                    client.joinLocks.set(targetGuildId, joinLock);
+                if (client.lavalink.getHealthyNodes().length === 0) {
+                    return res.status(503).json({ error: 'No Lavalink nodes are currently available.' });
                 }
-
-                const unlock = await joinLock.lock();
-                try {
-                    player = client.players.get(targetGuildId) || null;
-                    if (!player) {
-                        const node = client.lavalink.shoukaku.options.nodeResolver(client.lavalink.shoukaku.nodes);
-                        if (!node) {
-                            return res.status(503).json({ error: 'No Lavalink nodes are currently available.' });
-                        }
-
-                        const guild = client.guilds.cache.get(targetGuildId);
-                        const shoukakuPlayer = await client.lavalink.shoukaku.joinVoiceChannel({
-                            guildId: targetGuildId,
-                            channelId: targetVoiceChannelId,
-                            shardId: guild?.shardId ?? 0,
-                            deaf: true
-                        });
-                        
-                        // We don't have a text channel ID from the web interface, so we just use the voice channel ID or an empty string
-                        player = new YesubassPlayer(client, shoukakuPlayer, targetGuildId, '', targetVoiceChannelId);
-                        client.players.set(targetGuildId, player);
-                        logger.info(`[API] Joined voice channel in guild ${targetGuildId}`);
-                    }
-                } finally {
-                    unlock();
-                }
+                player = await joinVoiceWithFailover(client, targetGuildId, targetVoiceChannelId);
             }
 
             const user = client.users.cache.get(userId) || { id: userId, username: userName || 'Web User' };
