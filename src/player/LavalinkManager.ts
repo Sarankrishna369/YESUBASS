@@ -19,8 +19,11 @@ export class LavalinkManager {
             moveOnDisconnect: true,
             resume: true,
             resumeTimeout: 30,
-            reconnectTries: 10,
+            resumeByLibrary: true,
+            reconnectTries: 15,
+            reconnectInterval: 5,
             restTimeout: 15000,
+            voiceConnectionTimeout: 20,
             nodeResolver: (nodesMap) => {
                 let nodesArray = Array.from(nodesMap.values());
                 if (nodesArray.length === 0 && this.nodeReferences.size > 0) {
@@ -40,8 +43,9 @@ export class LavalinkManager {
                     return undefined;
                 }
                 
-                logger.info(`nodeResolver: Found ${availableNodes.length} healthy node(s)`);
-                return availableNodes.sort((a, b) => a.penalties - b.penalties)[0];
+                const sorted = availableNodes.sort((a, b) => a.penalties - b.penalties);
+                logger.info(`nodeResolver: Selected ${sorted[0].name} (penalties: ${sorted[0].penalties}, healthy: ${availableNodes.length})`);
+                return sorted[0];
             }
         });
 
@@ -69,6 +73,12 @@ export class LavalinkManager {
             }
             return originalSet(key, node);
         };
+
+        for (const [k, n] of this.shoukaku.nodes) {
+            if (!this.nodeReferences.has(k)) {
+                this.nodeReferences.set(k, n);
+            }
+        }
 
         this.shoukaku.on('ready', (name) => {
             logger.success(`Lavalink node ${name} emitted ready event (CONNECTED)!`);
@@ -129,5 +139,15 @@ export class LavalinkManager {
                 }
             }
         }, 30000);
+    }
+
+    /**
+     * Returns all connected Lavalink nodes sorted by lowest penalty load.
+     */
+    public getHealthyNodes(): Node[] {
+        const nodesMap = this.shoukaku.nodes.size > 0 ? this.shoukaku.nodes : this.nodeReferences;
+        return Array.from(nodesMap.values())
+            .filter(node => node.state === 1)
+            .sort((a, b) => a.penalties - b.penalties);
     }
 }

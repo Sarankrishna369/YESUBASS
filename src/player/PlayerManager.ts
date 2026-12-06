@@ -98,7 +98,7 @@ export class YesubassPlayer {
             this.client.emit('playerUpdate', this);
         });
 
-        this.player.on('closed', (_data: any) => {
+        this.player.on('closed', async (_data: any) => {
             logger.warn(`Player closed event in ${this.guildId}:`, _data);
             
             // Discord Voice Code 4014: Channel move, region handover, or server routing.
@@ -106,6 +106,24 @@ export class YesubassPlayer {
             if (_data && _data.code === 4014) {
                 logger.info(`Voice region / handover event 4014 in ${this.guildId}. Keeping player alive.`);
                 return;
+            }
+
+            // Discord Voice Code 4017: E2EE / DAVE protocol required by Discord.
+            // Try failing over to another healthy DAVE-capable Lavalink node if available.
+            if (_data && _data.code === 4017) {
+                logger.error(`Discord rejected voice with code 4017 (DAVE E2EE required) on node ${this.player.node.name} in ${this.guildId}.`);
+                const altNode = this.client.lavalink.getHealthyNodes().find(n => n.name !== this.player.node.name);
+                if (altNode && this.queue.current) {
+                    logger.info(`Attempting failover to node ${altNode.name} for ${this.guildId}...`);
+                    this.needsRecovery = true;
+                    try {
+                        await this.player.move(altNode.name);
+                        this.needsRecovery = false;
+                        return;
+                    } catch (moveErr) {
+                        logger.error(`Failover move to ${altNode.name} failed:`, moveErr);
+                    }
+                }
             }
 
             // Only preserve if it's a confirmed Lavalink issue (abnormal closure)
@@ -127,10 +145,23 @@ export class YesubassPlayer {
             }
         });
 
+        this.player.on('stuck', (data: any) => {
+            logger.warn(`Player stuck in ${this.guildId} (thresholdMs: ${data?.thresholdMs})`, data);
+            if (this.isPlayingSoundboard) {
+                this.player.stopTrack().catch(() => {});
+            } else {
+                this.playNext();
+            }
+        });
+
         this.player.on('exception', (_data) => {
             logger.error(`Player exception in ${this.guildId}`, _data);
             this.sendMessage('⚠️ **Error:** An exception occurred while playing the track.');
-            this.playNext();
+            if (this.isPlayingSoundboard) {
+                this.player.stopTrack().catch(() => {});
+            } else {
+                this.playNext();
+            }
             this.client.emit('playerUpdate', this);
         });
     }
@@ -211,10 +242,15 @@ export class YesubassPlayer {
         this.needsRecovery = false;
         logger.info(`[RECOVERY START] Attempting to recover player for ${this.guildId}...`);
         try {
+            if (this.client.lavalink.shoukaku.connections?.has(this.guildId)) {
+                await this.client.lavalink.shoukaku.leaveVoiceChannel(this.guildId).catch(() => {});
+            }
+            const guild = this.client.guilds.cache.get(this.guildId);
             const shoukakuPlayer = await this.client.lavalink.shoukaku.joinVoiceChannel({
                 guildId: this.guildId,
                 channelId: this.voiceChannelId,
-                shardId: 0
+                shardId: guild?.shardId ?? 0,
+                deaf: true
             });
             this.player = shoukakuPlayer;
             this.setupEvents(); // Re-bind events to the new player instance

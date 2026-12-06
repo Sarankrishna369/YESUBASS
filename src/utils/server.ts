@@ -272,6 +272,59 @@ function resolveGuildAndPlayer(client: YesubassClient, userId?: string): {
     return { targetGuildId, targetVoiceChannelId, player };
 }
 
+function getQueryIdentifiers(query: string): string[] {
+    const trimmed = query.trim();
+    if (trimmed.startsWith('http://') || trimmed.startsWith('https://')) {
+        return [trimmed];
+    }
+    if (/^(ytsearch|ytmsearch|scsearch|spsearch|amsearch):/i.test(trimmed)) {
+        return [trimmed];
+    }
+    return [`ytsearch:${trimmed}`, `ytmsearch:${trimmed}`, `scsearch:${trimmed}`];
+}
+
+function isUsableResolveResult(result: any): boolean {
+    if (!result || !result.data) return false;
+    if (result.loadType === 'error' || result.loadType === 'empty') return false;
+    if (result.loadType === 'search') return Array.isArray(result.data) && result.data.length > 0;
+    if (result.loadType === 'playlist') return Array.isArray(result.data.tracks) && result.data.tracks.length > 0;
+    return result.loadType === 'track';
+}
+
+/**
+ * Resolves tracks across identifiers and healthy Lavalink nodes with automatic fallback.
+ */
+async function resolveWithFallback(
+    client: YesubassClient,
+    identifiers: string[],
+    preferredNode?: any
+): Promise<{ result: any; lastError: any }> {
+    const healthyNodes = client.lavalink.getHealthyNodes();
+    const candidates = preferredNode && preferredNode.state === 1
+        ? [preferredNode, ...healthyNodes.filter(n => n.name !== preferredNode.name)]
+        : healthyNodes;
+
+    if (candidates.length === 0) {
+        return { result: null, lastError: new Error('No Lavalink nodes available.') };
+    }
+
+    let lastError: any = null;
+    for (const identifier of identifiers) {
+        for (const node of candidates.slice(0, 3)) {
+            try {
+                const res = await node.rest.resolve(identifier);
+                if (isUsableResolveResult(res)) {
+                    return { result: res, lastError: null };
+                }
+            } catch (err) {
+                lastError = err;
+            }
+        }
+    }
+
+    return { result: null, lastError };
+}
+
 export function startApiServer(client: YesubassClient) {
     const app = express();
     const searchCache = new Map<string, { timestamp: number, results: any[] }>();
@@ -385,6 +438,83 @@ export function startApiServer(client: YesubassClient) {
         logger.info(`[API] Soundboard request for sound: ${soundName} by user: ${userId} in guild: ${targetGuildId}`);
 
         try {
+            if (client.lavalink.getHealthyNodes().length === 0) {
+                return res.status(503).json({ error: 'No Lavalink nodes are currently available.' });
+            }
+
+            let searchUrl = soundName;
+            const builtInSounds: Record<string, string> = {
+                'Airhorn': 'ytsearch:Airhorn sound effect',
+                'Ba Dum Tss': 'https://www.youtube.com/watch?v=obKLdou0LH0',
+                'Bruh': 'https://www.youtube.com/watch?v=2ZIpFytCSVc',
+                'Sad Trombone': 'ytsearch:Sad Trombone sound effect',
+                'Applause': 'ytsearch:Applause sound effect',
+                'Crickets': 'https://www.youtube.com/watch?v=K8E_zMLCRNg',
+                'Nani!?': 'ytsearch:Nani sound effect',
+                'Quack': 'ytsearch:Duck Quack sound effect'
+            };
+
+            if (builtInSounds[soundName]) {
+                searchUrl = builtInSounds[soundName];
+            } else if (!soundName.startsWith('http')) {
+                // Must be a custom sound
+                if (soundUrlCache.has(soundName)) {
+                    searchUrl = soundUrlCache.get(soundName)!;
+                } else {
+                    // Try to resolve from Supabase
+                    try {
+                        const supaRes = await fetch(`${SUPABASE_URL}/rest/v1/custom_sounds?or=(filename.eq.${encodeURIComponent(soundName)},name.eq.${encodeURIComponent(soundName)})&select=url&limit=1`, {
+                            headers: {
+                                'apikey': SUPABASE_KEY,
+                                'Authorization': `Bearer ${SUPABASE_KEY}`
+                            }
+                        });
+                        if (supaRes.ok) {
+                            const rows: any = await supaRes.json();
+                            if (Array.isArray(rows) && rows.length > 0 && rows[0].url) {
+                                searchUrl = rows[0].url;
+                                soundUrlCache.set(soundName, rows[0].url);
+                            }
+                        }
+                    } catch (dbErr) {
+                        logger.warn('[Soundboard] Supabase lookup skipped:', (dbErr as any)?.message || dbErr);
+                    }
+
+                    if (!searchUrl.startsWith('http')) {
+                        const localFilePath = path.join(soundsDir, path.basename(soundName));
+                        if (fs.existsSync(localFilePath)) {
+                            try {
+                                const buffer = fs.readFileSync(localFilePath);
+                                searchUrl = await uploadSoundPermanently(path.basename(soundName), buffer);
+                            } catch {
+                                const cleanName = soundName.replace(/^\d+-/, '').replace(/_+/g, ' ').replace(/\.[^/.]+$/, '');
+                                searchUrl = `ytsearch:${cleanName} sound effect`;
+                            }
+                        } else {
+                            const cleanName = soundName.replace(/^\d+-/, '').replace(/_+/g, ' ').replace(/\.[^/.]+$/, '');
+                            searchUrl = `ytsearch:${cleanName} sound effect`;
+                        }
+                    }
+                }
+            }
+
+            const cleanSoundLabel = soundName.replace(/^\d+-/, '').replace(/_+/g, ' ').replace(/\.[^/.]+$/, '');
+            const candidateIdentifiers = [
+                searchUrl,
+                `ytsearch:${cleanSoundLabel} sound effect`,
+                `scsearch:${cleanSoundLabel} sound effect`
+            ].filter((val, idx, arr) => arr.indexOf(val) === idx);
+
+            const { result } = await resolveWithFallback(client, candidateIdentifiers, player?.player?.node);
+            if (!result) {
+                return res.status(404).json({ error: 'Sound track could not be resolved.' });
+            }
+
+            const track: any = result.loadType === 'search' ? result.data[0] : (result.loadType === 'playlist' ? result.data.tracks[0] : result.data);
+            if (!track || !track.encoded) {
+                return res.status(404).json({ error: 'Sound not found' });
+            }
+
             if (!player) {
                 let joinLock = client.joinLocks.get(targetGuildId);
                 if (!joinLock) {
@@ -418,95 +548,22 @@ export function startApiServer(client: YesubassClient) {
                 }
             }
 
-            const node = client.lavalink.shoukaku.options.nodeResolver(client.lavalink.shoukaku.nodes);
-            if (!node) {
-                return res.status(503).json({ error: 'No Lavalink nodes available.' });
-            }
+            const user = client.users.cache.get(userId) || { id: userId, username: userName || 'Web User' };
+            const effectiveName = userName || (user as any).username || 'A friend';
+            const finalDisplayName = displayName || soundName;
 
-            let searchUrl = soundName;
-            // If it's a known built-in sound, map it to a youtube search or specific URL
-            const builtInSounds: Record<string, string> = {
-                'Airhorn': 'https://www.youtube.com/watch?v=2Tt04ZSlbZ0',
-                'Ba Dum Tss': 'https://www.youtube.com/watch?v=obKLdou0LH0',
-                'Bruh': 'https://www.youtube.com/watch?v=2ZIpFytCSVc',
-                'Sad Trombone': 'https://www.youtube.com/watch?v=CQeezCdF4cg',
-                'Applause': 'https://www.youtube.com/watch?v=YXrgpQ-O20M',
-                'Crickets': 'https://www.youtube.com/watch?v=K8E_zMLCRNg',
-                'Nani!?': 'https://www.youtube.com/watch?v=7uZO_nUuFIE',
-                'Quack': 'https://www.youtube.com/watch?v=x8oPqE-Gq70'
-            };
+            // Play soundboard effect immediately in voice (interrupts & seamlessly resumes song)
+            await player.playSoundboard({ track: track as any, requester: { id: userId, username: effectiveName } as any });
 
-            if (builtInSounds[soundName]) {
-                searchUrl = builtInSounds[soundName];
-            } else if (!soundName.startsWith('http')) {
-                // Must be a custom sound
-                if (soundUrlCache.has(soundName)) {
-                    searchUrl = soundUrlCache.get(soundName)!;
-                } else {
-                    // Try to resolve from Supabase
-                    try {
-                        const supaRes = await fetch(`${SUPABASE_URL}/rest/v1/custom_sounds?or=(filename.eq.${encodeURIComponent(soundName)},name.eq.${encodeURIComponent(soundName)})&select=url&limit=1`, {
-                            headers: {
-                                'apikey': SUPABASE_KEY,
-                                'Authorization': `Bearer ${SUPABASE_KEY}`
-                            }
-                        });
-                        if (supaRes.ok) {
-                            const rows: any = await supaRes.json();
-                            if (Array.isArray(rows) && rows.length > 0 && rows[0].url) {
-                                searchUrl = rows[0].url;
-                                soundUrlCache.set(soundName, rows[0].url);
-                            }
-                        }
-                    } catch (dbErr) {
-                        logger.error('[Soundboard] Error querying Supabase for sound URL:', dbErr);
-                    }
+            // Broadcast to all connected web clients in real time!
+            broadcastEvent('soundboard_played', {
+                soundName,
+                displayName: finalDisplayName,
+                userName: effectiveName,
+                userId
+            });
 
-                    if (!searchUrl.startsWith('http')) {
-                        const localFilePath = path.join(soundsDir, path.basename(soundName));
-                        if (fs.existsSync(localFilePath)) {
-                            try {
-                                const buffer = fs.readFileSync(localFilePath);
-                                searchUrl = await uploadSoundPermanently(path.basename(soundName), buffer);
-                            } catch {
-                                const cleanName = soundName.replace(/^\d+-/, '').replace(/_+/g, ' ').replace('.mp3', '');
-                                searchUrl = `ytsearch:${cleanName} sound effect`;
-                            }
-                        } else {
-                            const cleanName = soundName.replace(/^\d+-/, '').replace(/_+/g, ' ').replace('.mp3', '');
-                            searchUrl = `ytsearch:${cleanName} sound effect`;
-                        }
-                    }
-                }
-            }
-
-            const result = await node.rest.resolve(searchUrl);
-            if (!result || !result.data) {
-                return res.status(404).json({ error: 'Sound track could not be resolved.' });
-            }
-
-            const track: any = result.loadType === 'search' ? result.data[0] : (result.loadType === 'playlist' ? result.data.tracks[0] : result.data);
-            
-            if (track && track.encoded) {
-                const user = client.users.cache.get(userId) || { id: userId, username: userName || 'Web User' };
-                const effectiveName = userName || (user as any).username || 'A friend';
-                const finalDisplayName = displayName || soundName;
-
-                // Play soundboard effect immediately in voice (interrupts & seamlessly resumes song)
-                await player.playSoundboard({ track: track as any, requester: { id: userId, username: effectiveName } as any });
-
-                // Broadcast to all connected web clients in real time!
-                broadcastEvent('soundboard_played', {
-                    soundName,
-                    displayName: finalDisplayName,
-                    userName: effectiveName,
-                    userId
-                });
-
-                res.status(200).json({ success: true, message: `Playing ${soundName}` });
-            } else {
-                res.status(404).json({ error: 'Sound not found' });
-            }
+            res.status(200).json({ success: true, message: `Playing ${soundName}` });
 
         } catch (error) {
             logger.error(`[API] Failed to play soundboard:`, error);
@@ -553,7 +610,7 @@ export function startApiServer(client: YesubassClient) {
                 soundData: customRows
             });
         } catch (err) {
-            logger.error('[API] Failed to list sounds:', err);
+            logger.warn('[API] Supabase sound list unavailable, using local fallback:', (err as any)?.message || err);
             try {
                 const files = fs.readdirSync(soundsDir).filter(f => !f.startsWith('.') && /\.(mp3|wav|ogg|m4a|aac|flac)$/i.test(f));
                 return res.status(200).json({ sounds: files });
@@ -693,33 +750,15 @@ export function startApiServer(client: YesubassClient) {
                 trackAdded = cachedTrack;
                 player.queue.add({ track: cachedTrack, requester: requesterObj as any });
             } else {
-                const node = client.lavalink.shoukaku.options.nodeResolver(client.lavalink.shoukaku.nodes);
-                if (!node) {
+                if (client.lavalink.getHealthyNodes().length === 0) {
                     return res.status(503).json({ error: 'No Lavalink nodes available.' });
                 }
 
-                let searchPrefix = 'ytsearch:';
-                if (query.startsWith('http://') || query.startsWith('https://')) {
-                    searchPrefix = '';
-                }
+                const identifiers = getQueryIdentifiers(query);
+                const { result, lastError } = await resolveWithFallback(client, identifiers, player.player?.node);
 
-                let result: any = null;
-                try {
-                    result = await node.rest.resolve(`${searchPrefix}${query}`);
-                } catch (resolveErr: any) {
-                    if (searchPrefix === 'ytsearch:') {
-                        try {
-                            result = await node.rest.resolve(`ytmsearch:${query}`);
-                        } catch (e2) {
-                            try {
-                                result = await node.rest.resolve(`scsearch:${query}`);
-                            } catch (e3) {}
-                        }
-                    }
-                    if (!result) throw resolveErr;
-                }
-
-                if (!result || !result.data) {
+                if (!result) {
+                    if (lastError) throw lastError;
                     return res.status(404).json({ error: 'No results found.' });
                 }
 
@@ -904,33 +943,15 @@ export function startApiServer(client: YesubassClient) {
             return res.status(200).json({ results: cached.results });
         }
 
-        const node = client.lavalink.shoukaku.options.nodeResolver(client.lavalink.shoukaku.nodes);
-        if (!node) {
+        if (client.lavalink.getHealthyNodes().length === 0) {
             return res.status(503).json({ error: 'No Lavalink nodes available.' });
         }
 
         try {
-            let searchPrefix = 'ytsearch:';
-            if (trimmed.startsWith('http://') || trimmed.startsWith('https://')) {
-                searchPrefix = '';
-            }
+            const identifiers = getQueryIdentifiers(trimmed);
+            const { result } = await resolveWithFallback(client, identifiers);
 
-            let result: any = null;
-            try {
-                result = await node.rest.resolve(`${searchPrefix}${trimmed}`);
-            } catch (err: any) {
-                if (searchPrefix === 'ytsearch:') {
-                    try {
-                        result = await node.rest.resolve(`ytmsearch:${trimmed}`);
-                    } catch (err2) {
-                        try {
-                            result = await node.rest.resolve(`scsearch:${trimmed}`);
-                        } catch (err3) {}
-                    }
-                }
-            }
-
-            if (!result || !result.data) {
+            if (!result) {
                 return res.status(200).json({ results: [] });
             }
 
